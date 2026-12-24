@@ -25,15 +25,23 @@ CREATE TABLE IF NOT EXISTS pending_actions (token TEXT PRIMARY KEY, actor_id INT
   group_id INTEGER, expires_at REAL);
 CREATE TABLE IF NOT EXISTS bot_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS api_providers (name TEXT PRIMARY KEY, model TEXT, last_ok TEXT, last_error TEXT, error_at TEXT);
+CREATE TABLE IF NOT EXISTS game_players (user_id INTEGER PRIMARY KEY, display_name TEXT,
+  points INTEGER NOT NULL DEFAULT 0, ttt_wins INTEGER NOT NULL DEFAULT 0, ttt_losses INTEGER NOT NULL DEFAULT 0,
+  ttt_draws INTEGER NOT NULL DEFAULT 0, rps_wins INTEGER NOT NULL DEFAULT 0, rps_losses INTEGER NOT NULL DEFAULT 0,
+  rps_draws INTEGER NOT NULL DEFAULT 0, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS game_matches (match_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, game TEXT NOT NULL,
+  result TEXT NOT NULL, points INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 """
 TABLES = ("users", "admins", "groups", "user_memory", "conversation_history", "daily_usage",
-          "moderation_logs", "bot_settings", "api_providers")  # pending confirmations are not saved
+          "moderation_logs", "bot_settings", "api_providers",
+          "game_players", "game_matches")  # pending confirmations are not saved
 
 # The only method names the HTTP API will run.
 METHODS = frozenset("""get_setting set_setting delete_setting upsert_user get_user set_banned set_muted_until
 set_memory_enabled activate is_active add_history history clear_history set_memory memories delete_memory add_admin
 remove_admin is_admin admins reserve_usage release_usage usage_on usage_total usage_top counts save_group log logs
-create_pending take_pending provider_ok provider_error export_all""".split())
+create_pending take_pending provider_ok provider_error export_all
+record_match game_stats leaderboard game_rank""".split())
 
 
 class Store:
@@ -212,6 +220,42 @@ class Store:
         if row:
             self._q("DELETE FROM pending_actions WHERE token=?", token)
         return row
+
+    # games
+    def record_match(self, match_id, user_id, name, game, result, points):
+        # Values are checked first, so the column names built below can only be the six known ones.
+        if game not in ("ttt", "rps") or result not in ("win", "loss", "draw") or not 0 <= points <= 10:
+            raise ValueError("bad match")
+        if self._one("SELECT 1 AS ok FROM game_matches WHERE match_id=?", match_id):
+            return False
+        column = f"{game}_{ {'win': 'wins', 'loss': 'losses', 'draw': 'draws'}[result]}"
+        self.conn.execute("BEGIN")
+        try:
+            self._q("INSERT INTO game_matches (match_id,user_id,game,result,points) VALUES (?,?,?,?,?)",
+                    match_id, user_id, game, result, points)
+            self._q(f"INSERT INTO game_players (user_id,display_name,points,{column}) VALUES (?,?,?,1) "
+                    "ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name, "
+                    f"points=points+excluded.points, {column}={column}+1, updated_at=CURRENT_TIMESTAMP",
+                    user_id, name, points)
+            # Totals stay forever; only the newest match rows are kept, so the snapshot stays small.
+            self._q("DELETE FROM game_matches WHERE rowid <= (SELECT MAX(rowid) FROM game_matches) - 5000")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        return True
+
+    def game_stats(self, user_id):
+        return self._one("SELECT * FROM game_players WHERE user_id=?", user_id)
+
+    def leaderboard(self, limit=10):
+        return self._q("SELECT user_id,display_name,points FROM game_players ORDER BY points DESC, user_id LIMIT ?", limit)
+
+    def game_rank(self, user_id):
+        row = self._one("SELECT 1 + (SELECT COUNT(*) FROM game_players o WHERE o.points > g.points OR "
+                        "(o.points = g.points AND o.user_id < g.user_id)) AS rank FROM game_players g WHERE g.user_id=?",
+                        user_id)
+        return row["rank"] if row else None
 
     def provider_ok(self, name, model):
         # Only record changes; a timestamp on every reply would force constant saves.
